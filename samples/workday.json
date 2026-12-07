@@ -1,0 +1,12 @@
+{
+  "shift": "周六晚班",
+  "station": "窗边试录台",
+  "start": 5,
+  "practice": [2, 4],
+  "planned_offset": 0,
+  "effective_offset": 2,
+  "voice": [1, 2],
+  "replacement": [3, 5],
+  "later_bed": [8, 8],
+  "request_id": "学员样片-01"
+}
