@@ -22,6 +22,7 @@ from program.preview import preview_draft
 from program.publish import get_frozen_program, init_publications, publish_program
 from release.collection import collect_film
 from release.issue import init_films, issue_film
+from release.paired import init_paired_editions, paired_dispatch
 from release.receipt import init_receipts, list_first_receipts
 from seal.freeze import freeze_take, init_seals
 from seal.lookup import get_seal
@@ -43,6 +44,7 @@ def initialize_workshop(path):
             init_catalog, init_publications, init_stations, init_settings,
             init_playouts, init_readbacks, init_takes, init_meter_samples,
             init_seals, init_auditions, init_films, init_receipts,
+            init_paired_editions,
         ):
             initialize(db)
 
@@ -105,6 +107,30 @@ _POST = {
 }
 _PATCH = {'/drafts': update_draft, '/takes': record_meter_chunk}
 _READ_POSTS = {'/meter-simulations', '/previews'}
+_PAIRED_POSTS = {
+    '/paired-editions': 'register',
+    '/paired-editions/publish': 'publish',
+    '/paired-editions/withdraw': 'withdraw',
+}
+
+
+def _paired_endpoint(handler):
+    target = urlsplit(handler.path)
+    if handler.command == 'GET' and target.path == '/paired-editions':
+        query = parse_qs(target.query, keep_blank_values=True)
+        if query.keys() != {'edition_id'} or len(query['edition_id']) != 1:
+            raise WorkshopError('invalid_request', 'Expected one edition_id query parameter', 400)
+        return 'describe', {'edition_id': query['edition_id'][0]}
+    action = _PAIRED_POSTS.get(target.path) if handler.command == 'POST' else None
+    if action is None:
+        return None
+    if target.query:
+        raise WorkshopError('invalid_request', 'Send parameters in the JSON body', 400)
+    body = handler._read_body()
+    expected = {'edition_id', 'film_ids'} if action == 'register' else {'edition_id'}
+    if set(body.keys()) != expected:
+        raise WorkshopError('invalid_request', f'Expected JSON fields {sorted(expected)}', 400)
+    return action, body
 
 
 def _encode(value):
@@ -174,6 +200,12 @@ def _handler(path):
 
         def _dispatch(self):
             try:
+                paired = _paired_endpoint(self)
+                if paired is not None:
+                    action, params = paired
+                    status, view = paired_dispatch(path, action, params)
+                    self._send_json(status, view)
+                    return
                 fn, params, writes = self._route()
                 with closing(connect_database(path)) as db, db:
                     try:

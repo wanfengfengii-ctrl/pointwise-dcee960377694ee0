@@ -146,6 +146,25 @@ def issue_members(base):
     return films
 
 
+def issue_stray_member(base):
+    span = {"start": 5, "stop": 6}
+
+    def program(name, sample):
+        draft = ok(base, "/drafts", {"name": name, "start": 5, "samples": [sample]})
+        return ok(base, "/programs", {"draft_id": draft["id"], "revision": draft["revision"], **span})
+
+    original = program("另一返听", 0)
+    station = ok(base, "/stations", {"shift": "周六晚班", "position": "示范台"})
+    run = ok(base, "/runs", {"station_id": station["id"], "program_id": original["id"],
+                             "effective_offset": 0, **span})["run"]
+    take = ok(base, "/takes", {"run_id": run["id"], "sample_start": 5, "samples": [2], **span})["take"]
+    seal = ok(base, "/seals", {"take_id": take["id"]})
+    ok(base, "/retirements", {"take_id": take["id"]})
+    bed = program("另一底声", 1)
+    audition = ok(base, "/auditions", {"seal_id": seal["id"], "program_id": bed["id"], **span})
+    return ok(base, "/films", {"request_id": "散片-1", "audition_id": audition["id"]})
+
+
 def serve_workshop(path, port=0):
     server = closeout.serve_workshop(path, port)
 
@@ -179,6 +198,173 @@ def check_relay(classroom):
             raise AssertionError("The relay did not drop the reply")
 
 
+def check_paired(workshop, classroom, members):
+    film_ids = [item["film"]["id"] for item in members]
+    edition = ok(workshop, "/paired-editions", {"edition_id": "对照课件-甲", "film_ids": film_ids})
+    expect(edition["status"] == "ready" and edition["film_ids"] == film_ids,
+           "Edition was not ready once the classroom was stocked")
+    again = ok(workshop, "/paired-editions", {"edition_id": "对照课件-甲", "film_ids": film_ids})
+    expect(again == edition, "Same-id same-params registration was not idempotent")
+    view = ok(workshop, "/paired-editions", edition_id="对照课件-甲")
+    expect(view["status"] == "ready", "Query did not report the confirmed progress")
+    status, body = request(classroom, "/paired-copies", edition_id="对照课件-甲", code="任意码")
+    expect(status == 404 and "members" not in body, "Pickup opened before publish")
+    published = ok(workshop, "/paired-editions/publish", {"edition_id": "对照课件-甲"})
+    code = published["code"]
+    expect(published["status"] == "published" and type(code) is str and code,
+           "Publish did not return the group code")
+    status, _ = request(classroom, "/paired-copies", edition_id="对照课件-甲", code=code + "!")
+    expect(status == 404, "An invalid code opened pickup")
+    status, _ = request(classroom, "/paired-copies", edition_id="不存在的组", code=code)
+    expect(status == 404, "An unknown edition opened pickup")
+    copies = ok(classroom, "/paired-copies", edition_id="对照课件-甲", code=code)
+    expect(copies == {"edition_id": "对照课件-甲", "members": members},
+           "Paired copies differ from the original films and receipts")
+    return code
+
+
+def check_paired_conflicts(workshop, classroom, members, stray, code):
+    film_ids = [item["film"]["id"] for item in members]
+    stray_id = stray["film"]["id"]
+    status, _ = request(workshop, "/paired-editions",
+                        {"edition_id": "对照课件-甲", "film_ids": film_ids[::-1]})
+    expect(status == 409, "Reversed film order was not rejected as a parameter change")
+    status, _ = request(workshop, "/paired-editions",
+                        {"edition_id": "对照课件-甲", "film_ids": [film_ids[0], stray_id]})
+    expect(status == 409, "Changed film ids were not rejected")
+    status, _ = request(workshop, "/paired-editions",
+                        {"edition_id": "对照课件-串", "film_ids": [film_ids[0], stray_id]})
+    expect(status == 409, "Films from different seals were paired")
+    status, _ = request(workshop, "/paired-editions",
+                        {"edition_id": "对照课件-失", "film_ids": [film_ids[0], 999999]})
+    expect(status == 404, "An unknown film was not reported")
+    for path in ("/paired-editions/publish", "/paired-editions/withdraw"):
+        status, _ = request(workshop, path, {"edition_id": "不存在的组"})
+        expect(status == 404, f"An unknown edition was not reported by {path}")
+    status, _ = request(workshop, "/paired-editions", edition_id="不存在的组")
+    expect(status == 404, "An unknown edition query was not reported")
+    bad_bodies = [
+        {},
+        {"edition_id": "对照课件-坏"},
+        {"edition_id": "对照课件-坏", "film_ids": [film_ids[0]]},
+        {"edition_id": "对照课件-坏", "film_ids": [film_ids[0], film_ids[0]]},
+        {"edition_id": "对照课件-坏", "film_ids": [film_ids[0], "5"]},
+        {"edition_id": "对照课件-坏", "film_ids": film_ids, "extra": 1},
+        {"edition_id": "", "film_ids": film_ids},
+        {"edition_id": 7, "film_ids": film_ids},
+    ]
+    for body in bad_bodies:
+        status, _ = request(workshop, "/paired-editions", body)
+        expect(status == 400, f"A malformed registration was not rejected: {body}")
+    status, _ = request(workshop, "/paired-editions/publish", {})
+    expect(status == 400, "Publish without edition_id was not rejected")
+    status, _ = request(workshop, "/paired-editions")
+    expect(status == 400, "A query without edition_id was not rejected")
+    status, _ = request(classroom, "/paired-copies", edition_id="对照课件-甲")
+    expect(status == 400, "Pickup without a code was not rejected")
+    status, _ = request(classroom, "/paired-copies", edition_id="对照课件-甲", code="")
+    expect(status == 400, "Pickup with an empty code was not rejected")
+
+
+def check_withdraw_first(workshop, classroom, film_ids):
+    edition = ok(workshop, "/paired-editions", {"edition_id": "对照课件-乙", "film_ids": film_ids})
+    expect(edition["status"] == "ready", "The second edition was not ready")
+    withdrawn = ok(workshop, "/paired-editions/withdraw", {"edition_id": "对照课件-乙"})
+    expect(withdrawn["status"] == "withdrawn" and withdrawn["film_ids"] == film_ids,
+           "Withdraw did not succeed")
+    again = ok(workshop, "/paired-editions", {"edition_id": "对照课件-乙", "film_ids": film_ids})
+    expect(again["status"] == "withdrawn", "A withdrawn edition regained eligibility")
+    status, _ = request(workshop, "/paired-editions/publish", {"edition_id": "对照课件-乙"})
+    expect(status == 409, "Publish opened a withdrawn edition")
+    again = ok(workshop, "/paired-editions/withdraw", {"edition_id": "对照课件-乙"})
+    expect(again["status"] == "withdrawn", "Repeated withdraw was not idempotent")
+    status, body = request(classroom, "/paired-copies", edition_id="对照课件-乙", code="任意码")
+    expect(status == 404 and "members" not in body, "A withdrawn edition opened pickup")
+
+
+def check_relay_faults(workshop, classroom, film_ids):
+    held = RelayFault("hold", "POST", "/paired-shipments")
+    with relay(classroom, held) as relay_url:
+        os.environ["PAIR_CLASSROOM_URL"] = relay_url
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(request, workshop, "/paired-editions",
+                                  {"edition_id": "对照课件-丙", "film_ids": film_ids})
+            expect(held.hit.wait(3), "The shipment was not held by the relay")
+            status, view = request(workshop, "/paired-editions", edition_id="对照课件-丙")
+            expect(status == 200 and view["status"] == "preparing",
+                   "The teacher saw a ready result before the classroom was stocked")
+            status, view = request(workshop, "/paired-editions/publish",
+                                   {"edition_id": "对照课件-丙"})
+            expect(status == 202 and view["status"] == "preparing",
+                   "Publish did not wait for confirmed readiness")
+            status, view = request(workshop, "/paired-editions/withdraw",
+                                   {"edition_id": "对照课件-丙"})
+            expect(status == 200 and view["status"] == "withdrawn",
+                   "Withdraw did not succeed while preparing")
+            held.resume.set()
+            status, view = pending.result(timeout=10)
+            expect(status == 200 and view["status"] == "withdrawn",
+                   "A late shipment restored a withdrawn edition")
+        os.environ["PAIR_CLASSROOM_URL"] = classroom
+    status, _ = request(workshop, "/paired-editions/publish", {"edition_id": "对照课件-丙"})
+    expect(status == 409, "Publish opened a withdrawn edition after a late shipment")
+    status, body = request(classroom, "/paired-copies", edition_id="对照课件-丙", code="任意码")
+    expect(status == 404 and "members" not in body, "A late shipment opened pickup")
+
+    loss = RelayFault("drop_reply", "POST", "/paired-publications")
+    with relay(classroom, loss) as relay_url:
+        os.environ["PAIR_CLASSROOM_URL"] = relay_url
+        edition = ok(workshop, "/paired-editions", {"edition_id": "对照课件-丁", "film_ids": film_ids})
+        expect(edition["status"] == "ready", "The fourth edition was not ready")
+        status, view = request(workshop, "/paired-editions/publish", {"edition_id": "对照课件-丁"})
+        expect(status == 202 and view["status"] == "published",
+               "A lost publish reply did not leave a pending result")
+        expect(loss.forwarded.is_set(), "The publish notification did not reach the classroom")
+        first_code = view["code"]
+        published = ok(workshop, "/paired-editions/publish", {"edition_id": "对照课件-丁"})
+        expect(published["code"] == first_code, "A recovered publish returned a different code")
+        status, _ = request(workshop, "/paired-editions/withdraw", {"edition_id": "对照课件-丁"})
+        expect(status == 409, "Withdraw opened after an established publish")
+        os.environ["PAIR_CLASSROOM_URL"] = classroom
+    copies = ok(classroom, "/paired-copies", edition_id="对照课件-丁", code=first_code)
+    expect([member["film"]["samples"] for member in copies["members"]] == [[4], [5]],
+           "A recovered publish did not open pickup")
+    return first_code
+
+
+def check_resume_after_loss(workshop, classroom, film_ids):
+    os.environ["PAIR_CLASSROOM_URL"] = "http://127.0.0.1:1"
+    status, view = request(workshop, "/paired-editions",
+                           {"edition_id": "对照课件-戊", "film_ids": film_ids})
+    expect(status == 202 and view["status"] == "preparing",
+           "A lost shipment did not stay pending")
+    status, view = request(workshop, "/paired-editions/publish", {"edition_id": "对照课件-戊"})
+    expect(status == 202 and view["status"] == "preparing",
+           "Publish did not wait for confirmed readiness")
+    os.environ["PAIR_CLASSROOM_URL"] = classroom
+    edition = ok(workshop, "/paired-editions", {"edition_id": "对照课件-戊", "film_ids": film_ids})
+    expect(edition["status"] == "ready", "Resume after a lost answer did not stock the classroom")
+    published = ok(workshop, "/paired-editions/publish", {"edition_id": "对照课件-戊"})
+    copies = ok(classroom, "/paired-copies", edition_id="对照课件-戊", code=published["code"])
+    expect([member["film"]["samples"] for member in copies["members"]] == [[4], [5]],
+           "A resumed edition did not open pickup")
+
+    edition = ok(workshop, "/paired-editions", {"edition_id": "对照课件-己", "film_ids": film_ids})
+    expect(edition["status"] == "ready", "The sixth edition was not ready")
+    os.environ["PAIR_CLASSROOM_URL"] = "http://127.0.0.1:1"
+    status, view = request(workshop, "/paired-editions/publish", {"edition_id": "对照课件-己"})
+    expect(status == 202 and view["status"] == "published" and view["code"],
+           "A lost publish answer did not stay pending")
+    status, _ = request(workshop, "/paired-editions/withdraw", {"edition_id": "对照课件-己"})
+    expect(status == 409, "Withdraw opened while a publish decision stood")
+    os.environ["PAIR_CLASSROOM_URL"] = classroom
+    published = ok(workshop, "/paired-editions/publish", {"edition_id": "对照课件-己"})
+    expect(published["code"] == view["code"], "Recovery changed the publish code")
+    copies = ok(classroom, "/paired-copies", edition_id="对照课件-己", code=view["code"])
+    expect([member["film"]["samples"] for member in copies["members"]] == [[4], [5]],
+           "A recovered publish did not open pickup")
+
+
 def smoke():
     with TemporaryDirectory(prefix="paired-workshop-") as directory:
         work = Path(directory) / "workshop.sqlite"
@@ -188,15 +374,45 @@ def smoke():
                 issued = issue_members(workshop)
             expect(ok(classroom, "/health") == {"ready": True}, "Classroom stopped with the workshop")
             check_relay(classroom)
-        with listening(serve_classroom(room)) as classroom, listening(serve_workshop(work)) as workshop:
-            expect(ok(classroom, "/health") == {"ready": True}, "Classroom did not reopen")
-            members = [ok(workshop, "/films", film_id=item["film"]["id"]) for item in issued]
-            book = ok(workshop, "/closeout", shift="周六晚班")
-        samples = [member["film"]["samples"] for member in members]
-        receipts = [member["receipt"] for member in members]
-        expect(samples == [[4], [5]] and members == issued, "Incorrect V1 films or original receipts")
-        expect(book["entries"] == receipts, "Incorrect V1 closeout")
-        print(json.dumps({"samples": samples, "first_receipts": receipts}, ensure_ascii=False))
+        with listening(serve_classroom(room)) as classroom:
+            os.environ["PAIR_CLASSROOM_URL"] = classroom
+            with listening(serve_workshop(work)) as workshop:
+                expect(ok(classroom, "/health") == {"ready": True}, "Classroom did not reopen")
+                members = [ok(workshop, "/films", film_id=item["film"]["id"]) for item in issued]
+                book = ok(workshop, "/closeout", shift="周六晚班")
+                samples = [member["film"]["samples"] for member in members]
+                receipts = [member["receipt"] for member in members]
+                expect(samples == [[4], [5]] and members == issued,
+                       "Incorrect V1 films or original receipts")
+                expect(book["entries"] == receipts, "Incorrect V1 closeout")
+                stray = issue_stray_member(workshop)
+                book = ok(workshop, "/closeout", shift="周六晚班")
+                code = check_paired(workshop, classroom, members)
+                check_paired_conflicts(workshop, classroom, members, stray, code)
+            copies = ok(classroom, "/paired-copies", edition_id="对照课件-甲", code=code)
+            expect(copies["members"] == members,
+                   "Classroom did not serve published copies with the workshop stopped")
+        with listening(serve_classroom(room)) as classroom:
+            os.environ["PAIR_CLASSROOM_URL"] = classroom
+            copies = ok(classroom, "/paired-copies", edition_id="对照课件-甲", code=code)
+            expect(copies["members"] == members,
+                   "Classroom did not serve published copies after reopening")
+            with listening(serve_workshop(work)) as workshop:
+                published = ok(workshop, "/paired-editions/publish", {"edition_id": "对照课件-甲"})
+                expect(published["code"] == code, "Re-publish after reopening changed the code")
+                status, _ = request(workshop, "/paired-editions/withdraw",
+                                    {"edition_id": "对照课件-甲"})
+                expect(status == 409, "Withdraw opened after publish")
+                film_ids = [member["film"]["id"] for member in members]
+                check_withdraw_first(workshop, classroom, film_ids)
+                check_relay_faults(workshop, classroom, film_ids)
+                check_resume_after_loss(workshop, classroom, film_ids)
+                book_after = ok(workshop, "/closeout", shift="周六晚班")
+                expect(book_after == book, "Pairing added ordinary first receipts")
+        picked = [member["film"]["samples"] for member in copies["members"]]
+        print(json.dumps({"samples": samples, "first_receipts": receipts,
+                          "paired": {"edition_id": "对照课件-甲", "code": code,
+                                     "picked_samples": picked}}, ensure_ascii=False))
 
 
 def run_server(server, role):
